@@ -11,5 +11,12 @@
     "ACCESS_TEAM_DOMAIN": "dawn-mountain-9c54.cloudflareaccess.com",
     "ACCESS_AUD": "6a3187644b722f0381837a523ee974d023c9c279543f3fec8ba893179dd19da8",
     "ROSTER_API_URL": "https://roster-api.iterverse.net"
-  }
+  },
+  "ratelimits": [
+    {
+      "name": "TOKEN_LIMITER",
+      "namespace_id": "3001",
+      "simple": { "limit": 20, "period": 60 }
+    }
+  ]
 }

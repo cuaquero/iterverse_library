@@ -14,7 +14,7 @@
 // against a closed allowlist/branch set, so "library" must be registered
 // there (see its "library"/"chat"/"jobs" any-active-enrollment branches) or
 // every login here is unconditionally denied.
-export async function checkRosterEntitlement(env: Env, email: string): Promise<boolean> {
+export async function checkRosterEntitlement(env: Env, email: string): Promise<{ entitled: boolean; isAdmin: boolean }> {
   const response = await fetch(`${env.ROSTER_API_URL}/api/entitlement/check`, {
     method: "POST",
     headers: {
@@ -29,8 +29,11 @@ export async function checkRosterEntitlement(env: Env, email: string): Promise<b
     // into the same silent `false`, making a token problem indistinguishable
     // from a real lockout when reading `wrangler tail` output.
     console.error(`checkRosterEntitlement: roster API returned ${response.status} for entitlement check`);
-    return false;
+    return { entitled: false, isAdmin: false };
   }
-  const data = await response.json<{ entitled?: boolean }>().catch(() => ({ entitled: false }));
-  return data.entitled === true;
+  const data = await response.json<{ entitled?: boolean; isAdmin?: boolean }>().catch(() => ({}) as { entitled?: boolean; isAdmin?: boolean });
+  // `isAdmin` comes from the Hub's live admin list, so removing someone there
+  // takes their Library admin role away on their next login.
+  const entitled = data.entitled === true;
+  return { entitled, isAdmin: entitled && data.isAdmin === true };
 }

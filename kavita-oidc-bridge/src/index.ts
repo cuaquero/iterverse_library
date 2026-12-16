@@ -24,13 +24,10 @@
 // Iterverse already uses elsewhere, putting that into the token as a
 // role claim Kavita understands out of the box (its default RolesClaim).
 //
-// Known limitation, deliberate for now: ADMIN_EMAILS (below) is a
-// separate, manually-maintained copy of the "Instructor Dashboard Users"
-// Access policy's email list, not a live link to it - Access's own API
-// could be queried at request time instead, but that's a real
-// dependency (a scoped Cloudflare API token, an extra network call in
-// the auth path, cache invalidation) that wasn't justified for a spike.
-// If this becomes real infrastructure, that's the first thing to fix.
+// Admin role: taken from the Hub entitlement response's `isAdmin`, the same
+// live admin list every other Iterverse product uses, so removing an admin
+// in the Hub removes their Library admin role on their next login. (This
+// replaced a hand-maintained ADMIN_EMAILS copy, which never saw removals.)
 
 import { verifyAccessJwt } from "../access";
 import { checkRosterEntitlement } from "../roster";
@@ -55,8 +52,10 @@ export interface Env {
   SIGNING_KEY_PRIVATE_JWK: string;
   /** JSON-stringified public JWK - not sensitive, but kept as a var for symmetry */
   SIGNING_KEY_PUBLIC_JWK: string;
-  /** JSON-stringified array of admin emails (Worker secret - see note above) */
-  ADMIN_EMAILS: string;
+  /** No longer read: admins now come from the Hub's isAdmin. Safe to delete this secret. */
+  ADMIN_EMAILS?: string;
+  /** Per-IP limiter on /token (wrangler.jsonc "ratelimits"). Optional so a missing binding doesn't break login. */
+  TOKEN_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };
   /** Iterverse roster service base URL, e.g. https://roster-api.iterverse.net */
   ROSTER_API_URL: string;
   /** Bearer key shared with the roster service's own SERVICE_KEY (Worker secret) */
@@ -81,13 +80,11 @@ function safeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-function isAdmin(email: string, adminEmailsJson: string): boolean {
-  try {
-    const admins = JSON.parse(adminEmailsJson) as string[];
-    return admins.some((a) => a.toLowerCase() === email.toLowerCase());
-  } catch {
-    return false;
-  }
+async function sha256Base64Url(value: string): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)));
+  let bin = "";
+  for (const b of digest) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
 async function handleDiscovery(env: Env): Promise<Response> {
@@ -102,6 +99,7 @@ async function handleDiscovery(env: Env): Promise<Response> {
     scopes_supported: ["openid", "email", "profile"],
     claims_supported: ["sub", "email", "email_verified", "name", "preferred_username", ROLES_CLAIM],
     token_endpoint_auth_methods_supported: ["client_secret_post"],
+    code_challenge_methods_supported: ["S256"],
     grant_types_supported: ["authorization_code"],
   });
 }
@@ -118,6 +116,14 @@ async function handleAuthorize(request: Request, env: Env): Promise<Response> {
   const redirectUri = url.searchParams.get("redirect_uri");
   const state = url.searchParams.get("state") ?? "";
   const nonce = url.searchParams.get("nonce") ?? "";
+  const codeChallenge = url.searchParams.get("code_challenge") ?? "";
+  const codeChallengeMethod = url.searchParams.get("code_challenge_method") ?? "";
+
+  // PKCE is optional here (used when the client sends it), but only S256 is
+  // accepted - "plain" would defeat the point.
+  if (codeChallenge && codeChallengeMethod !== "S256") {
+    return json({ error: "invalid_request", error_description: "code_challenge_method must be S256" }, 400);
+  }
 
   if (responseType !== "code" || clientId !== env.CLIENT_ID || redirectUri !== env.ALLOWED_REDIRECT_URI) {
     return json({ error: "invalid_request" }, 400);
@@ -136,8 +142,8 @@ async function handleAuthorize(request: Request, env: Env): Promise<Response> {
   // address - it says nothing about whether they're a real, currently
   // enrolled BTECH person. Same rule the retired Reader's access.ts used: reject before
   // ever minting a code, rather than after creating a session.
-  const entitled = await checkRosterEntitlement(env, email);
-  if (!entitled) {
+  const roster = await checkRosterEntitlement(env, email);
+  if (!roster.entitled) {
     const redirect = new URL(redirectUri);
     redirect.searchParams.set("error", "access_denied");
     redirect.searchParams.set("error_description", "not_entitled");
@@ -155,15 +161,17 @@ async function handleAuthorize(request: Request, env: Env): Promise<Response> {
   // unconditionally), but including it for everyone keeps this one branch
   // instead of two. If BTECH Catalog is ever renamed in Kavita, this must
   // be updated to match or every non-admin loses access on their next login.
-  const roles = isAdmin(email, env.ADMIN_EMAILS)
+  const roles = roster.isAdmin
     ? ["Admin", "Login", "library-BTECH Catalog"]
     : ["Login", "library-BTECH Catalog"];
 
   const code = await signJwt(
     {
+      use: "code", // so an id_token, signed with the same key, can't be redeemed as a code
       email,
       roles,
       nonce,
+      cc: codeChallenge || undefined,
       aud: clientId,
       exp: Math.floor(Date.now() / 1000) + CODE_TTL_SECONDS,
     },
@@ -178,6 +186,12 @@ async function handleAuthorize(request: Request, env: Env): Promise<Response> {
 }
 
 async function handleToken(request: Request, env: Env): Promise<Response> {
+  if (env.TOKEN_LIMITER) {
+    const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
+    const { success } = await env.TOKEN_LIMITER.limit({ key: ip });
+    if (!success) return json({ error: "slow_down" }, 429);
+  }
+
   const form = await request.formData();
   const grantType = form.get("grant_type");
   const code = form.get("code");
@@ -197,12 +211,25 @@ async function handleToken(request: Request, env: Env): Promise<Response> {
     return json({ error: "invalid_grant" }, 400);
   }
 
-  const codePayload = await verifyOwnJwt<{ email: string; roles: string[]; aud: string; nonce?: string }>(
-    code,
-    JSON.parse(env.SIGNING_KEY_PUBLIC_JWK),
-  );
-  if (!codePayload || codePayload.aud !== clientId) {
+  const codePayload = await verifyOwnJwt<{
+    use?: string;
+    email: string;
+    roles: string[];
+    aud: string;
+    nonce?: string;
+    cc?: string;
+  }>(code, JSON.parse(env.SIGNING_KEY_PUBLIC_JWK));
+  if (!codePayload || codePayload.use !== "code" || codePayload.aud !== clientId) {
     return json({ error: "invalid_grant", error_description: "Code invalid or expired" }, 400);
+  }
+
+  // If the authorization request carried a PKCE challenge, the token request
+  // must prove it holds the matching verifier.
+  if (codePayload.cc) {
+    const verifier = form.get("code_verifier");
+    if (typeof verifier !== "string" || !safeEqual(await sha256Base64Url(verifier), codePayload.cc)) {
+      return json({ error: "invalid_grant", error_description: "PKCE verification failed" }, 400);
+    }
   }
 
   const now = Math.floor(Date.now() / 1000);
