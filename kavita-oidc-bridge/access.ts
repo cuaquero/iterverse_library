@@ -35,6 +35,11 @@ interface AccessJwtPayload {
 // rotation without needing a time-based TTL.
 let cachedKeys: Map<string, CryptoKey> | null = null;
 let cachedTeamDomain: string | null = null;
+// Forced refetch on an unknown kid is allowed at most once per minute per
+// isolate, so a flood of forged tokens with random kids can't turn every
+// request into a fetch of the certs endpoint.
+let lastKeyRefetch = 0;
+const KEY_REFETCH_MIN_MS = 60_000;
 
 function base64UrlToBytes(b64url: string): Uint8Array {
   const padded = b64url + "=".repeat((4 - (b64url.length % 4)) % 4);
@@ -89,7 +94,8 @@ export async function verifyAccessJwt(jwt: string, teamDomain: string, expectedA
 
     let keys = await loadKeys(teamDomain);
     let key = keys.get(header.kid);
-    if (!key) {
+    if (!key && Date.now() - lastKeyRefetch > KEY_REFETCH_MIN_MS) {
+      lastKeyRefetch = Date.now();
       cachedKeys = null;
       keys = await loadKeys(teamDomain);
       key = keys.get(header.kid);
