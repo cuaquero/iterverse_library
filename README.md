@@ -85,6 +85,12 @@ Known limits:
 Run and deploy from `kavita-oidc-bridge/`: `npm install`, `npx wrangler dev`,
 `npx wrangler deploy`.
 
+The deployed Worker is named **`library-authentication`** (that name is what owns
+`kavita-oidc-bridge.iterverse.net`, and what holds the secrets above), even
+though this folder is called `kavita-oidc-bridge`. `wrangler.jsonc` uses the
+deployed name. Do not change it back: a deploy under any other name creates a
+new Worker with no secrets that serves nothing.
+
 ## Running and building
 
 Build and install steps are upstream's. See
